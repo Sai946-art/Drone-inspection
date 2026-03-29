@@ -1,0 +1,302 @@
+# Drone Inspection Backend — AWS + Python
+
+A serverless backend service for managing drone inspections built with **AWS Lambda**, **API Gateway**, **DynamoDB**, and **S3**.
+
+## Live API URL
+```
+https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod
+```
+> Note: Opening the base URL directly shows `Missing Authentication Token` — this is expected. Use the specific endpoints listed below.
+
+---
+
+## Tech Stack
+- Python 3.11
+- AWS Lambda
+- AWS API Gateway
+- AWS DynamoDB (Single-table design)
+- AWS S3 (Pre-signed URLs)
+- AWS IAM (Role-based, no credentials in code)
+- AWS CloudFormation (Infrastructure as Code)
+
+---
+
+## Folder Structure
+
+```
+drone-inspection/
+├── deploy.bat                              → One-click Windows deployment script
+├── README.md                              → This file
+├── infrastructure/
+│   └── cloudformation.yaml               → All AWS resources as code
+└── lambdas/
+    ├── create_inspection/
+    │   └── handler.py                     → POST /inspections
+    ├── list_inspections_by_warehouse/
+    │   └── handler.py                     → GET /warehouses/{id}/inspections
+    ├── list_inspections_by_drone/
+    │   └── handler.py                     → GET /drones/{id}/inspections
+    ├── generate_presigned_url/
+    │   └── handler.py                     → POST /inspections/{id}/images/upload-url
+    └── list_images/
+        └── handler.py                     → GET /inspections/{id}/images
+```
+
+---
+
+## Architecture
+
+```
+Client
+  │
+  ▼
+API Gateway  (REST API — prod stage)
+  │
+  ├── POST /inspections                             → Lambda: create_inspection
+  ├── GET  /warehouses/{warehouse_id}/inspections   → Lambda: list_by_warehouse
+  ├── GET  /drones/{drone_id}/inspections           → Lambda: list_by_drone
+  ├── POST /inspections/{id}/images/upload-url      → Lambda: generate_presigned_url
+  └── GET  /inspections/{id}/images                 → Lambda: list_images
+             │
+             ├── DynamoDB (DroneInspections — single table)
+             └── S3 Bucket (drone-inspection-images-praveen-2024)
+                   ▲
+                   │  Direct PUT upload (Lambda NOT in upload path)
+                 Client uses pre-signed URL
+```
+
+All AWS resources are defined in **CloudFormation**. Lambda functions use **IAM roles** — zero hardcoded credentials anywhere in code.
+
+---
+
+## DynamoDB Design — Single Table
+
+**Table name:** `DroneInspections`
+**Primary Key:** `PK` (String) + `SK` (String)
+
+### Why Single Table?
+In DynamoDB, queries are fast only on key attributes. By storing all entity types in one table with a carefully designed key schema, every access pattern is served with a fast **Query** operation — no expensive table scans needed.
+
+### Key Schema
+
+| Entity / Access Pattern          | PK                            | SK                            |
+|----------------------------------|-------------------------------|-------------------------------|
+| Inspection primary record        | `INSPECTION#{inspection_id}`  | `METADATA`                    |
+| Warehouse → Inspections lookup   | `WAREHOUSE#{warehouse_id}`    | `INSPECTION#{inspection_id}`  |
+| Drone → Inspections lookup       | `DRONE#{drone_id}`            | `INSPECTION#{inspection_id}`  |
+| Inspection → Images lookup       | `INSPECTION#{inspection_id}`  | `IMAGE#{image_id}`            |
+
+### Example Items in DynamoDB
+
+```json
+// Primary inspection record
+{ "PK": "INSPECTION#abc-123", "SK": "METADATA",
+  "inspection_id": "abc-123", "warehouse_id": "wh-001",
+  "drone_id": "drone-007", "status": "CREATED" }
+
+// Warehouse index record
+{ "PK": "WAREHOUSE#wh-001", "SK": "INSPECTION#abc-123",
+  "inspection_id": "abc-123", "warehouse_id": "wh-001" }
+
+// Drone index record
+{ "PK": "DRONE#drone-007", "SK": "INSPECTION#abc-123",
+  "inspection_id": "abc-123", "drone_id": "drone-007" }
+
+// Image metadata record
+{ "PK": "INSPECTION#abc-123", "SK": "IMAGE#img-456",
+  "image_id": "img-456", "s3_key": "inspections/abc-123/images/...",
+  "upload_status": "PENDING" }
+```
+
+---
+
+## Access Patterns
+
+| # | Pattern | DynamoDB Operation |
+|---|---------|-------------------|
+| 1 | Create inspection | `PutItem` × 3 (primary + warehouse index + drone index) |
+| 2 | List inspections by warehouse | `Query` — PK=`WAREHOUSE#{id}`, SK begins_with `INSPECTION#` |
+| 3 | List inspections by drone | `Query` — PK=`DRONE#{id}`, SK begins_with `INSPECTION#` |
+| 4 | List images for inspection | `Query` — PK=`INSPECTION#{id}`, SK begins_with `IMAGE#` |
+
+All patterns use **Query** (not Scan) — fast and cost-efficient.
+
+---
+
+## S3 Pre-signed URL Flow
+
+```
+1. Client  →  POST /inspections/{id}/images/upload-url  { file_name, content_type }
+2. Lambda  →  Validates inspection exists in DynamoDB
+3. Lambda  →  Generates S3 pre-signed PUT URL (valid 15 minutes)
+4. Lambda  →  Stores image metadata in DynamoDB (status: PENDING)
+5. Lambda  →  Returns { upload_url, image_id, s3_key } to client
+6. Client  →  HTTP PUT directly to S3 using upload_url  ← Lambda NOT involved
+```
+
+**Why pre-signed URLs?**
+Lambda has a 6 MB payload limit and costs money per millisecond. Large images go directly to S3. Pre-signed URLs delegate upload rights temporarily without exposing any credentials.
+
+---
+
+## API Reference
+
+### 1. Create Inspection
+```
+POST https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/inspections
+Content-Type: application/json
+
+Body:
+{
+  "warehouse_id": "wh-001",
+  "drone_id": "drone-007",
+  "description": "Roof inspection - Section A"
+}
+
+Response 201:
+{
+  "message": "Inspection created successfully",
+  "inspection": {
+    "inspection_id": "dec31d76-5279-4aee-90e5-f8a4608ee270",
+    "warehouse_id": "wh-001",
+    "drone_id": "drone-007",
+    "description": "Roof inspection - Section A",
+    "status": "CREATED",
+    "created_at": "2026-03-28T06:37:30.956506+00:00",
+    "updated_at": "2026-03-28T06:37:30.956506+00:00"
+  }
+}
+```
+
+### 2. List Inspections by Warehouse
+```
+GET https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/warehouses/wh-001/inspections
+
+Response 200:
+{
+  "warehouse_id": "wh-001",
+  "count": 1,
+  "inspections": [ { ... } ]
+}
+```
+
+### 3. List Inspections by Drone
+```
+GET https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/drones/drone-007/inspections
+
+Response 200:
+{
+  "drone_id": "drone-007",
+  "count": 1,
+  "inspections": [ { ... } ]
+}
+```
+
+### 4. Generate Image Upload URL
+```
+POST https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/inspections/dec31d76-5279-4aee-90e5-f8a4608ee270/images/upload-url
+Content-Type: application/json
+
+Body:
+{
+  "file_name": "photo.jpg",
+  "content_type": "image/jpeg"
+}
+
+Response 200:
+{
+  "image_id": "ae0bb1a3-d71e-4879-af5b-2aa97dfcc400",
+  "upload_url": "https://s3.amazonaws.com/...?X-Amz-Signature=...",
+  "s3_key": "inspections/{id}/images/{image_id}_photo.jpg",
+  "expires_in_seconds": 900,
+  "content_type": "image/jpeg"
+}
+```
+
+### 5. List Images for Inspection
+```
+GET https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/inspections/dec31d76-5279-4aee-90e5-f8a4608ee270/images
+
+Response 200:
+{
+  "inspection_id": "dec31d76-5279-4aee-90e5-f8a4608ee270",
+  "count": 1,
+  "images": [
+    {
+      "image_id": "ae0bb1a3-d71e-4879-af5b-2aa97dfcc400",
+      "file_name": "photo.jpg",
+      "s3_key": "inspections/.../images/...",
+      "upload_status": "PENDING",
+      "created_at": "2026-03-28T06:38:38.362957+00:00"
+    }
+  ]
+}
+```
+
+---
+
+## Test the APIs — Windows Command Prompt
+
+### 1. Create Inspection
+```bash
+curl -X POST "https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/inspections" -H "Content-Type: application/json" -d "{\"warehouse_id\":\"wh-001\",\"drone_id\":\"drone-007\",\"description\":\"Roof check\"}"
+```
+
+### 2. List Inspections by Warehouse
+```bash
+curl "https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/warehouses/wh-001/inspections"
+```
+
+### 3. List Inspections by Drone
+```bash
+curl "https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/drones/drone-007/inspections"
+```
+
+### 4. Generate Image Upload URL
+```bash
+curl -X POST "https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/inspections/dec31d76-5279-4aee-90e5-f8a4608ee270/images/upload-url" -H "Content-Type: application/json" -d "{\"file_name\":\"photo.jpg\",\"content_type\":\"image/jpeg\"}"
+```
+
+### 5. List Images
+```bash
+curl "https://s0rf13br39.execute-api.ap-south-1.amazonaws.com/prod/inspections/dec31d76-5279-4aee-90e5-f8a4608ee270/images"
+```
+
+---
+
+## IAM Security
+
+- Lambda functions use an **IAM execution role** — no AWS keys anywhere in code
+- The role has **least-privilege** permissions:
+  - DynamoDB: only `PutItem`, `GetItem`, `Query` on the inspections table
+  - S3: only `PutObject`, `GetObject` on the `inspections/*` prefix
+- S3 bucket blocks all public access — images only accessible via pre-signed URLs
+
+---
+
+## Design Decisions
+
+| Decision | Reason |
+|----------|--------|
+| Single DynamoDB table | All access patterns served by Query — no joins, no scans |
+| Duplicate inspection data for warehouse/drone records | Avoids extra GetItem calls — read performance optimized |
+| Pre-signed URLs for image upload | Avoids Lambda 6MB limit — S3 handles large files natively |
+| 3 separate PutItem calls | Simple, readable, and reliable |
+| PAY_PER_REQUEST DynamoDB billing | No capacity planning needed for variable workloads |
+| CloudFormation for infrastructure | All resources version-controlled, reproducible in one command |
+
+---
+
+## Deployment
+
+### Prerequisites
+- AWS CLI installed and configured (`aws configure`)
+- AWS account with admin permissions
+
+### Deploy everything in one command (Windows)
+```bash
+cd drone-inspection
+deploy.bat
+```
+
+This automatically creates DynamoDB table, S3 bucket, IAM role, 5 Lambda functions, and API Gateway with all routes.
